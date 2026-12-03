@@ -56,6 +56,33 @@ let
           description = "Shell commands executed as the service's main process.";
         };
 
+        preUnload = mkOption {
+          type = types.lines;
+          default = "";
+          example = ''kill -QUIT "$MAINPID"'';
+          description = ''
+            Shell commands executed before activation unloads the service
+            to reload it, which happens when a switch changes its plist.
+            They do not run when the service is removed from the
+            configuration, on logout or reboot, or when the service is
+            stopped manually with {command}`launchctl`.
+
+            The commands run as root. {env}`MAINPID` holds the PID of the
+            service's running main process, and the commands are skipped
+            when the service isn't running. Afterwards, activation waits up
+            to {option}`serviceConfig.ExitTimeOut` seconds (20 if unset, no
+            limit if 0) for that process to exit, then unloads the service
+            as usual. A service with {option}`serviceConfig.KeepAlive` may
+            be restarted by launchd between its exit and the unload.
+
+            This lets a service stop gracefully on a signal other than the
+            SIGTERM launchd sends. For example, gitlab-runner finishes its
+            running jobs on SIGQUIT, so it can set this to
+            `kill -QUIT "$MAINPID"` with an
+            {option}`serviceConfig.ExitTimeOut` of 7200.
+          '';
+        };
+
         # preStart = mkOption {
         #   type = types.lines;
         #   default = "";

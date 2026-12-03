@@ -15,11 +15,32 @@ let
     ${prefix} launchctl setenv ${name} '${value}'
   '');
 
-  launchdActivation = basedir: target: ''
+  preUnloadSnippet = launchctl: name: service: let
+    timeout = if service.serviceConfig.ExitTimeOut == null then 20 else service.serviceConfig.ExitTimeOut;
+    waitCondition = ''kill -0 "$MAINPID" 2>/dev/null''
+      + optionalString (timeout != 0) " && [ \"$waited\" -lt ${toString timeout} ]";
+  in ''
+    MAINPID=$(${launchctl}launchctl list '${service.serviceConfig.Label}' 2>/dev/null | sed -n 's/^[[:space:]]*"PID" = \([0-9]*\);$/\1/p' || true)
+    if [ -n "$MAINPID" ]; then
+      echo "stopping service ${name} before reload" >&2
+      MAINPID=$MAINPID ${pkgs.writeShellScript "${name}-pre-unload" service.preUnload} || true
+      waited=0
+      while ${waitCondition}; do
+        sleep 1
+        waited=$((waited + 1))
+      done
+    fi
+  '';
+
+  preUnloadSnippets = launchctl: services: mapAttrs'
+    (name: service: nameValuePair "${service.serviceConfig.Label}.plist" (preUnloadSnippet launchctl name service))
+    (filterAttrs (_: service: service.preUnload != "") services);
+
+  launchdActivation = basedir: target: preUnload: ''
     if ! diff '${cfg.build.launchd}/Library/${basedir}/${target}' '/Library/${basedir}/${target}' &> /dev/null; then
       if test -f '/Library/${basedir}/${target}'; then
         echo "reloading service $(basename ${target} .plist)" >&2
-        launchctl unload '/Library/${basedir}/${target}' || true
+        ${preUnload}launchctl unload '/Library/${basedir}/${target}' || true
       else
         echo "creating service $(basename ${target} .plist)" >&2
       fi
@@ -31,13 +52,13 @@ let
     fi
   '';
 
-  userLaunchdActivation = target: let
+  userLaunchdActivation = target: preUnload: let
     user = lib.escapeShellArg config.system.primaryUser;
   in ''
     if ! diff ${cfg.build.launchd}/user/Library/LaunchAgents/${target} ~${user}/Library/LaunchAgents/${target} &> /dev/null; then
       if test -f ~${user}/Library/LaunchAgents/${target}; then
         echo "reloading user service $(basename ${target} .plist)" >&2
-        launchctl asuser "$(id -u -- ${user})" sudo --user=${user} -- launchctl unload ~${user}/Library/LaunchAgents/${target} || true
+        ${preUnload}launchctl asuser "$(id -u -- ${user})" sudo --user=${user} -- launchctl unload ~${user}/Library/LaunchAgents/${target} || true
       else
         echo "creating user service $(basename ${target} .plist)" >&2
       fi
@@ -52,6 +73,12 @@ let
   launchAgents = filter (f: f.enable) (attrValues config.environment.launchAgents);
   launchDaemons = filter (f: f.enable) (attrValues config.environment.launchDaemons);
   userLaunchAgents = filter (f: f.enable) (attrValues config.environment.userLaunchAgents);
+
+  agentPreUnloads = preUnloadSnippets "" config.launchd.agents;
+  daemonPreUnloads = preUnloadSnippets "" config.launchd.daemons;
+  userAgentPreUnloads = let
+    user = lib.escapeShellArg config.system.primaryUser;
+  in preUnloadSnippets ''launchctl asuser "$(id -u -- ${user})" sudo --user=${user} -- '' config.launchd.user.agents;
 
 in
 
@@ -104,8 +131,8 @@ in
 
       ${concatStringsSep "\n" (launchdVariables "" config.launchd.envVariables)}
 
-      ${concatMapStringsSep "\n" (attr: launchdActivation "LaunchAgents" attr.target) launchAgents}
-      ${concatMapStringsSep "\n" (attr: launchdActivation "LaunchDaemons" attr.target) launchDaemons}
+      ${concatMapStringsSep "\n" (attr: launchdActivation "LaunchAgents" attr.target (agentPreUnloads.${attr.target} or "")) launchAgents}
+      ${concatMapStringsSep "\n" (attr: launchdActivation "LaunchDaemons" attr.target (daemonPreUnloads.${attr.target} or "")) launchDaemons}
 
       for f in /run/current-system/Library/LaunchAgents/*; do
         [[ -e "$f" ]] || break  # handle when directory is empty
@@ -145,7 +172,7 @@ in
       ${optionalString (builtins.length userLaunchAgents > 0) ''
       sudo --user=${user} -- mkdir -p ~${user}/Library/LaunchAgents
       ''}
-      ${concatMapStringsSep "\n" (attr: userLaunchdActivation attr.target) userLaunchAgents}
+      ${concatMapStringsSep "\n" (attr: userLaunchdActivation attr.target (userAgentPreUnloads.${attr.target} or "")) userLaunchAgents}
 
       for f in /run/current-system/user/Library/LaunchAgents/*; do
         [[ -e "$f" ]] || break  # handle when directory is empty

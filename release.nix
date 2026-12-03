@@ -99,6 +99,7 @@ in {
   tests.homebrew-cleanup-check = makeTest ./tests/homebrew-cleanup-check.nix;
   tests.homebrew-shell-integration = makeTest ./tests/homebrew-shell-integration.nix;
   tests.launchd-daemons = makeTest ./tests/launchd-daemons.nix;
+  tests.launchd-pre-unload = makeTest ./tests/launchd-pre-unload.nix;
   tests.launchd-setenv = makeTest ./tests/launchd-setenv.nix;
   tests.networking-firewall = makeTest ./tests/networking-firewall.nix;
   tests.networking-hostname = makeTest ./tests/networking-hostname.nix;
