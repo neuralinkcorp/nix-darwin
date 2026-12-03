@@ -22,6 +22,33 @@ let
 
       env = config.environment // optionalAttrs (config.path != "") { PATH = config.path; };
 
+      exitTimeOut = if config.serviceConfig.ExitTimeOut == null then 20 else config.serviceConfig.ExitTimeOut;
+
+      stopWrapper = pkgs.writeScript "${name}-stop-wrapper" ''
+        #! ${stdenv.shell}
+        set -m
+
+        stop() {
+          trapped=1
+          if [ ${toString exitTimeOut} != 0 ] && [ -z "''${watchdog-}" ]; then
+            (sleep ${toString exitTimeOut}; kill -KILL -- -"$MAINPID") 2>/dev/null &
+            watchdog=$!
+          fi
+          ${config.stopScript}
+        }
+        trap stop TERM
+
+        ${config.command} &
+        MAINPID=$!
+        while
+          trapped=
+          wait "$MAINPID"; status=$?
+          [ -n "$trapped" ]
+        do :; done
+        [ -n "''${watchdog-}" ] && kill -- -"$watchdog" 2>/dev/null
+        exit "$status"
+      '';
+
     in
 
     { options = {
@@ -54,6 +81,28 @@ let
           type = types.lines;
           default = "";
           description = "Shell commands executed as the service's main process.";
+        };
+
+        stopScript = mkOption {
+          type = types.lines;
+          default = "";
+          example = ''kill -QUIT "$MAINPID"'';
+          description = ''
+            Shell commands executed when launchd stops the service, instead of
+            letting launchd's SIGTERM reach the service's processes. `$MAINPID`
+            holds the PID of the service's main process, which is also the ID
+            of its process group, so `kill -QUIT -- -"$MAINPID"` signals every
+            process of the service.
+
+            The service is still killed with SIGKILL `serviceConfig.ExitTimeOut`
+            seconds after the stop request (20 if unset, never if 0), so raise
+            it for services that drain work on shutdown.  For example,
+            gitlab-runner finishes its running jobs on SIGQUIT but aborts them
+            on SIGTERM, so it wants the example above together with
+            `serviceConfig.ExitTimeOut = 7200`.
+
+            Requires `command` or `script` to be set.
+          '';
         };
 
         # preStart = mkOption {
@@ -90,7 +139,7 @@ let
         serviceConfig.ProgramArguments = mkIf (config.command != "") [
           "/bin/sh"
           "-c"
-          "/bin/wait4path /nix/store && exec ${config.command}"
+          "/bin/wait4path /nix/store && exec ${if config.stopScript == "" then config.command else stopWrapper}"
         ];
         serviceConfig.EnvironmentVariables = mkIf (env != {}) env;
       };
@@ -195,6 +244,15 @@ in
   };
 
   config = {
+
+    assertions = concatMap ({ path, services }: mapAttrsToList (name: service: {
+      assertion = service.stopScript == "" || service.command != "";
+      message = "${showOption (path ++ [ name "stopScript" ])} requires `command` or `script` to be set.";
+    }) services) [
+      { path = [ "launchd" "agents" ]; services = cfg.agents; }
+      { path = [ "launchd" "daemons" ]; services = cfg.daemons; }
+      { path = [ "launchd" "user" "agents" ]; services = cfg.user.agents; }
+    ];
 
     system.requiresPrimaryUser =
       lib.map (
